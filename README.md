@@ -2,7 +2,7 @@
 
 Full-stack veterinary clinic, pet care booking, and medical records platform built with **NestJS**, **SQLite + TypeORM**, and **Next.js (React 19 + Tailwind CSS v4)**.
 
-© 2026 PawCare Hub. All Rights Reserved. Developed by Farhana Karim Labonno.
+© 2026 PawCare Hub. All Rights Reserved. Developed by Farhana Karim Labonno. Asssisted By Rifat Bin Alam
 
 ---
 
