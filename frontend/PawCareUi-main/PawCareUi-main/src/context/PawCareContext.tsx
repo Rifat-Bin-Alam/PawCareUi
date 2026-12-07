@@ -1,7 +1,7 @@
 'use client';
 // ============================================================
 // PawCare Hub – Centralized State Context + localStorage Sync
-// 
+// ============================================================
 import React, { createContext, useContext, useReducer, useEffect, useCallback, type ReactNode } from 'react';
 import type {
   PawCareState, User, Pet, ServiceItem, TimeSlot, Booking,

@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+:root {
+  --color-espresso: #240702;
+  --color-orange: #F26419;
+  --color-lavender: #E6D7FF;
+  --color-apricot: #FFA364;
+  --color-peach: #FFBE6B;
+  --color-rose: #FAD4E8;
+  --color-pistachio: #C8E283;
+  --color-cream: #FBFBE8;
+  --color-plum: #310E68;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 100px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+/* Print receipt support */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-receipt,
+  .print-receipt * {
+    visibility: visible;
+  }
+  .print-receipt {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+  }
+}

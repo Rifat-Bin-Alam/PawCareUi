@@ -1,0 +1,879 @@
+
+
+========== .\backend\src\bookings\entities\booking.entity.ts ==========
+import {
+  Entity,
+  PrimaryGeneratedColumn,
+  Column,
+  CreateDateColumn,
+  UpdateDateColumn,
+  ManyToOne,
+  JoinColumn,
+  Index,
+} from 'typeorm';
+
+import { User } from '../../users/entities/user.entity';
+import { Pet } from '../../pets/entities/pet.entity';
+import { Service } from '../../services/entities/service.entity';
+
+export enum BookingStatus {
+  PENDING = 'PENDING',
+  CONFIRMED = 'CONFIRMED',
+  REJECTED = 'REJECTED',
+  CANCELLED = 'CANCELLED',
+  COMPLETED = 'COMPLETED',
+}
+
+@Entity('bookings')
+@Index(['ownerId'])
+@Index(['providerId'])
+@Index(['serviceId'])
+@Index(['petId'])
+export class Booking {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column()
+  ownerId: number;
+
+  @ManyToOne(() => User, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'ownerId' })
+  owner: User;
+
+  @Column()
+  providerId: number;
+
+  @ManyToOne(() => User, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'providerId' })
+  provider: User;
+
+  @Column()
+  petId: number;
+
+  @ManyToOne(() => Pet, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'petId' })
+  pet: Pet;
+
+  @Column()
+  serviceId: number;
+
+  @ManyToOne(() => Service, { onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'serviceId' })
+  service: Service;
+
+  @Column({ type: 'date' })
+  bookingDate: string;
+
+  @Column({ type: 'text' })
+  bookingTime: string;
+
+  @Column({
+    type: 'simple-enum',
+    enum: BookingStatus,
+    default: BookingStatus.PENDING,
+  })
+  status: BookingStatus;
+
+  @Column({ type: 'text', nullable: true })
+  notes: string | null;
+
+  @CreateDateColumn()
+  createdAt: Date;
+
+  @UpdateDateColumn()
+  updatedAt: Date;
+}
+
+
+
+========== .\backend\src\bookings\bookings.service.ts ==========
+
+import {
+  Injectable,
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+
+import { Booking, BookingStatus } from './entities/booking.entity';
+import { CreateBookingDto } from './dto/create-booking.dto';
+import { PetsService } from '../pets/pets.service';
+import { ServicesService } from '../services/services.service';
+
+@Injectable()
+export class BookingsService {
+  constructor(
+    @InjectRepository(Booking)
+    private readonly bookingsRepository: Repository<Booking>,
+    private readonly petsService: PetsService,
+    private readonly servicesService: ServicesService,
+  ) {}
+
+  async create(ownerId: number, dto: CreateBookingDto): Promise<Booking> {
+    const pet = await this.petsService.findOne(dto.petId, ownerId);
+    const service = await this.servicesService.findOne(dto.serviceId);
+
+    if (service.providerId === ownerId) {
+      throw new BadRequestException('You cannot book your own service');
+    }
+
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dto.bookingTime)) {
+      throw new BadRequestException('Booking time must use HH:mm format');
+    }
+
+    const requestedDate = new Date(`${dto.bookingDate}T${dto.bookingTime}:00`);
+
+    if (Number.isNaN(requestedDate.getTime())) {
+      throw new BadRequestException('Invalid booking date or time');
+    }
+
+    if (requestedDate <= new Date()) {
+      throw new BadRequestException('Booking must be scheduled in the future');
+    }
+
+    const [hours, minutes] = dto.bookingTime.split(':').map(Number);
+    const requestedStart = hours * 60 + minutes;
+    const requestedEnd = requestedStart + service.durationMinutes;
+
+    if (requestedEnd > 24 * 60) {
+      throw new BadRequestException(
+        'This service cannot be scheduled past midnight',
+      );
+    }
+
+    const existingBookings = await this.bookingsRepository.find({
+      where: [
+        {
+          providerId: service.providerId,
+          bookingDate: dto.bookingDate,
+          status: BookingStatus.PENDING,
+        },
+        {
+          providerId: service.providerId,
+          bookingDate: dto.bookingDate,
+          status: BookingStatus.CONFIRMED,
+        },
+      ],
+      relations: { service: true },
+    });
+
+    const hasConflict = existingBookings.some((existing) => {
+      const [existingHours, existingMinutes] = existing.bookingTime
+        .split(':')
+        .map(Number);
+
+      const existingStart = existingHours * 60 + existingMinutes;
+      const existingEnd =
+        existingStart + existing.service.durationMinutes;
+
+      return (
+        requestedStart < existingEnd &&
+        requestedEnd > existingStart
+      );
+    });
+
+    if (hasConflict) {
+      throw new ConflictException(
+        'This provider already has a booking during that time',
+      );
+    }
+
+    const booking = this.bookingsRepository.create({
+      ownerId,
+      providerId: service.providerId,
+      petId: pet.id,
+      serviceId: service.id,
+      bookingDate: dto.bookingDate,
+      bookingTime: dto.bookingTime,
+      notes: dto.notes?.trim() || null,
+      status: BookingStatus.PENDING,
+    });
+
+    return this.bookingsRepository.save(booking);
+  }
+
+  async findAllByOwner(ownerId: number): Promise<Booking[]> {
+    return this.bookingsRepository.find({
+      where: { ownerId },
+      relations: { pet: true, service: true, provider: true },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async findAllByProvider(providerId: number): Promise<Booking[]> {
+    return this.bookingsRepository.find({
+      where: { providerId },
+     relations: { pet: true, service: true, owner: true },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async updateStatus(
+    bookingId: number,
+    providerId: number,
+    status: BookingStatus,
+  ): Promise<Booking> {
+    const booking = await this.bookingsRepository.findOne({
+      where: { id: bookingId, providerId },
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    const allowedTransitions: Record<BookingStatus, BookingStatus[]> = {
+      [BookingStatus.PENDING]: [
+        BookingStatus.CONFIRMED,
+        BookingStatus.REJECTED,
+      ],
+      [BookingStatus.CONFIRMED]: [
+        BookingStatus.COMPLETED,
+        BookingStatus.CANCELLED,
+      ],
+      [BookingStatus.REJECTED]: [],
+      [BookingStatus.CANCELLED]: [],
+      [BookingStatus.COMPLETED]: [],
+    };
+
+    if (!allowedTransitions[booking.status].includes(status)) {
+      throw new BadRequestException(
+        `Cannot change booking status from ${booking.status} to ${status}`,
+      );
+    }
+
+    booking.status = status;
+    return this.bookingsRepository.save(booking);
+  }
+}
+
+
+
+========== .\backend\src\bookings\bookings.controller.ts ==========
+
+import {
+  Controller,
+  Get,
+  Post,
+  Patch,
+  Body,
+  Param,
+  ParseIntPipe,
+  Req,
+  UseGuards,
+  UnauthorizedException,
+} from '@nestjs/common';
+import type { Request } from 'express';
+
+import { BookingsService } from './bookings.service';
+import { CreateBookingDto } from './dto/create-booking.dto';
+import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
+
+import { AuthGuard } from '../auth/auth.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
+import { UserRole } from '../users/entities/user.entity';
+
+@Controller('bookings')
+@UseGuards(AuthGuard, RolesGuard)
+export class BookingsController {
+  constructor(private readonly bookingsService: BookingsService) {}
+
+  private getUserId(request: Request): number {
+    const userId = request.session.userId;
+
+    if (!userId) {
+      throw new UnauthorizedException('Please log in first');
+    }
+
+    return userId;
+  }
+
+  // Pet owner: create a booking
+  @Post()
+  @Roles(UserRole.PET_OWNER)
+  create(
+    @Body() dto: CreateBookingDto,
+    @Req() request: Request,
+  ) {
+    return this.bookingsService.create(this.getUserId(request), dto);
+  }
+
+  // Pet owner: view their bookings
+  @Get('my')
+  @Roles(UserRole.PET_OWNER)
+  findMine(@Req() request: Request) {
+    return this.bookingsService.findAllByOwner(this.getUserId(request));
+  }
+
+  // Service provider: view bookings assigned to them
+  @Get('provider')
+  @Roles(UserRole.SERVICE_PROVIDER)
+  findProviderBookings(@Req() request: Request) {
+    return this.bookingsService.findAllByProvider(this.getUserId(request));
+  }
+
+  // Service provider: update the status of their own booking
+  @Patch(':id/status')
+  @Roles(UserRole.SERVICE_PROVIDER)
+  updateStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateBookingStatusDto,
+    @Req() request: Request,
+  ) {
+    return this.bookingsService.updateStatus(
+      id,
+      this.getUserId(request),
+      dto.status,
+    );
+  }
+}
+
+
+
+========== .\backend\src\bookings\bookings.module.ts ==========
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+
+import { Booking } from './entities/booking.entity';
+import { BookingsController } from './bookings.controller';
+import { BookingsService } from './bookings.service';
+
+import { PetsModule } from '../pets/pets.module';
+import { ServicesModule } from '../services/services.module';
+import { UsersModule } from '../users/users.module';
+
+@Module({
+  imports: [
+    TypeOrmModule.forFeature([Booking]),
+    PetsModule,
+    ServicesModule,
+    UsersModule,
+  ],
+  controllers: [BookingsController],
+  providers: [BookingsService],
+  exports: [BookingsService],
+})
+export class BookingsModule {}
+
+
+========== .\backend\src\bookings\dto\create-booking.dto.ts ==========
+import {
+  IsDateString,
+  IsInt,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+
+export class CreateBookingDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  petId: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  serviceId: number;
+
+  @IsDateString({ strict: true })
+  bookingDate: string;
+
+  @IsString()
+  bookingTime: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  notes?: string;
+}
+
+
+
+========== .\frontend\src\app\bookings\page.tsx ==========
+
+"use client";
+
+import { useEffect, useState } from "react";
+
+const API_URL = "http://localhost:3001";
+
+type Booking = {
+  id: number;
+  ownerId: number;
+  petId: number;
+  serviceId: number;
+  bookingDate: string;
+  bookingTime: string;
+  status: "PENDING" | "CONFIRMED" | "REJECTED" | "CANCELLED" | "COMPLETED";
+  notes: string | null;
+  pet?: {
+    name: string;
+  };
+  service?: {
+    name: string;
+    price: number;
+    durationMinutes: number;
+  };
+  provider?: {
+    fullName: string;
+  };
+};
+
+function formatDate(date: string) {
+  const parsed = new Date(`${date}T00:00:00`);
+  return parsed.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}
+
+function formatTime(time: string) {
+  const [hours, minutes] = time.split(":").map(Number);
+  const suffix = hours >= 12 ? "PM" : "AM";
+  const displayHours = hours % 12 || 12;
+
+  return `${displayHours}:${String(minutes).padStart(2, "0")} ${suffix}`;
+}
+
+function getStatusStyle(status: Booking["status"]) {
+  switch (status) {
+    case "CONFIRMED":
+      return "bg-[#C8E283] text-[#240702]";
+    case "PENDING":
+      return "bg-[#FFBE6B] text-[#240702]";
+    case "REJECTED":
+      return "bg-red-100 text-red-800";
+    case "CANCELLED":
+      return "bg-gray-200 text-gray-700";
+    case "COMPLETED":
+      return "bg-[#E6D7FF] text-[#310E68]";
+    default:
+      return "bg-gray-100 text-gray-700";
+  }
+}
+
+export default function BookingsPage() {
+  const [bookings, setBookings] = useState<Booking[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [unauthorized, setUnauthorized] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadBookings() {
+      try {
+        const response = await fetch(`${API_URL}/bookings/my`, {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+        });
+
+        if (response.status === 401) {
+          if (active) setUnauthorized(true);
+          return;
+        }
+
+        if (!response.ok) {
+          throw new Error("Could not load your bookings. Please try again.");
+        }
+
+        const data: Booking[] = await response.json();
+
+        if (active) {
+          setBookings(data);
+          setError("");
+        }
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Something went wrong while loading bookings.",
+          );
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    loadBookings();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <main className="min-h-screen bg-[#FBFBE8] text-[#240702]">
+      <header className="flex flex-wrap items-center justify-between gap-4 bg-[#240702] px-6 py-5 text-white md:px-16">
+        <a href="/" className="text-2xl font-black">
+          PawCare<span className="text-[#F26419]">Hub.</span>
+        </a>
+
+        <nav className="flex items-center gap-6 font-bold">
+          <a href="/services" className="hover:text-[#FFBE6B]">
+            Services
+          </a>
+          <a href="/dashboard" className="hover:text-[#FFBE6B]">
+            Dashboard
+          </a>
+        </nav>
+      </header>
+
+      <section className="mx-auto max-w-5xl px-6 py-12">
+        <h1 className="text-4xl font-black">My Bookings</h1>
+
+        <p className="mt-3 text-[#6B5148]">
+          View your pet care appointments and their latest status.
+        </p>
+
+        <a
+          href="/services"
+          className="mt-7 inline-block rounded-full bg-[#F26419] px-6 py-3 font-bold text-white transition hover:bg-[#d9500e]"
+        >
+          + Book a Service
+        </a>
+
+        {loading && (
+          <div className="mt-10 rounded-3xl bg-white p-8 text-center shadow-sm">
+            <p className="font-semibold">Loading your bookings...</p>
+          </div>
+        )}
+
+        {unauthorized && (
+          <div className="mt-10 rounded-3xl bg-white p-8 text-center shadow-sm">
+            <h2 className="text-2xl font-black">Please log in</h2>
+            <p className="mt-3 text-[#6B5148]">
+              You need to log in to view your bookings.
+            </p>
+            <a
+              href="/login"
+              className="mt-5 inline-block rounded-full bg-[#F26419] px-6 py-3 font-bold text-white"
+            >
+              Login
+            </a>
+          </div>
+        )}
+
+        {error && (
+          <div className="mt-10 rounded-3xl border border-red-200 bg-red-50 p-6 text-red-800">
+            <p className="font-semibold">{error}</p>
+            <button
+              onClick={() => window.location.reload()}
+              className="mt-3 font-bold underline"
+            >
+              Try again
+            </button>
+          </div>
+        )}
+
+        {!loading && !error && !unauthorized && bookings.length === 0 && (
+          <div className="mt-10 rounded-3xl bg-white p-10 text-center shadow-sm">
+            <div className="text-5xl">🐾</div>
+            <h2 className="mt-4 text-2xl font-black">
+              No bookings yet
+            </h2>
+            <p className="mt-3 text-[#6B5148]">
+              Your pet's appointments will appear here after you book a service.
+            </p>
+            <a
+              href="/services"
+              className="mt-6 inline-block rounded-full bg-[#F26419] px-6 py-3 font-bold text-white"
+            >
+              Explore Services
+            </a>
+          </div>
+        )}
+
+        {!loading && !error && !unauthorized && bookings.length > 0 && (
+          <div className="mt-10 space-y-5">
+            {bookings.map((booking) => (
+              <article
+                key={booking.id}
+                className="rounded-3xl bg-white p-7 shadow-sm transition hover:shadow-md"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-bold text-[#F26419]">
+                      Booking #{booking.id}
+                    </p>
+
+                    <h2 className="mt-2 text-2xl font-black">
+                      {booking.service?.name ?? "Service"}
+                    </h2>
+
+                    <p className="mt-3 text-[#6B5148]">
+                      Pet: {booking.pet?.name ?? "Pet"}
+                    </p>
+
+                    <p className="mt-1 text-[#6B5148]">
+                      Date: {formatDate(booking.bookingDate)}
+                    </p>
+
+                    <p className="mt-1 text-[#6B5148]">
+                      Time: {formatTime(booking.bookingTime)}
+                    </p>
+
+                    {booking.provider?.fullName && (
+                      <p className="mt-1 text-[#6B5148]">
+                        Provider: {booking.provider.fullName}
+                      </p>
+                    )}
+
+                    {booking.service?.price !== undefined && (
+                      <p className="mt-2 font-bold text-[#240702]">
+                        Price: ৳{Number(booking.service.price).toLocaleString("en-BD")}
+                      </p>
+                    )}
+
+                    {booking.notes && (
+                      <p className="mt-3 text-sm text-[#6B5148]">
+                        Notes: {booking.notes}
+                      </p>
+                    )}
+                  </div>
+
+                  <span
+                    className={`${getStatusStyle(booking.status)} rounded-full px-4 py-2 text-sm font-bold`}
+                  >
+                    {booking.status}
+                  </span>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}
+
+
+
+========== .\frontend\src\app\services\page.tsx ==========
+
+"use client";
+
+import { useEffect, useState } from "react";
+
+const API_URL = "http://localhost:3001";
+
+interface Service {
+  id: number;
+  name: string;
+  category: string;
+  description: string;
+  price: number;
+  durationMinutes: number;
+  isActive: boolean;
+}
+
+const categoryStyles: Record<
+  string,
+  { icon: string; color: string; label: string }
+> = {
+  VETERINARY: {
+    icon: "🩺",
+    color: "bg-[#E6D7FF]",
+    label: "Veterinary Care",
+  },
+  GROOMING: {
+    icon: "✂️",
+    color: "bg-[#FAD4E8]",
+    label: "Pet Grooming",
+  },
+  BOARDING: {
+    icon: "🏡",
+    color: "bg-[#C8E283]",
+    label: "Pet Boarding",
+  },
+  WELLNESS: {
+    icon: "💚",
+    color: "bg-[#FFA364]",
+    label: "Pet Wellness",
+  },
+};
+
+const defaultStyle = {
+  icon: "🐾",
+  color: "bg-[#E6D7FF]",
+  label: "Pet Care",
+};
+
+export default function ServicesPage() {
+  const [services, setServices] = useState<Service[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const loadServices = async () => {
+    try {
+      setLoading(true);
+      setError("");
+
+      const response = await fetch(`${API_URL}/services`, {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+      });
+
+      if (!response.ok) {
+        throw new Error("Unable to load services. Please try again.");
+      }
+
+      const data: Service[] = await response.json();
+      setServices(data);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Something went wrong while loading services.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadServices();
+  }, []);
+
+  return (
+    <main className="min-h-screen bg-[#FBFBE8] text-[#240702]">
+      <header className="flex items-center justify-between bg-[#240702] px-6 py-5 text-white md:px-16">
+        <a href="/" className="text-2xl font-black">
+          PawCare<span className="text-[#F26419]">Hub.</span>
+        </a>
+
+        <a
+          href="/login"
+          className="rounded-full bg-[#F26419] px-5 py-2 font-bold"
+        >
+          Login
+        </a>
+      </header>
+
+      <section className="px-6 py-16 text-center">
+        <p className="font-bold uppercase tracking-widest text-[#F26419]">
+          Explore PawCare Hub
+        </p>
+
+        <h1 className="mt-4 text-4xl font-black md:text-5xl">
+          Our Pet Care Services
+        </h1>
+
+        <p className="mx-auto mt-5 max-w-xl text-[#6B5148]">
+          Discover services designed to keep your beloved pets healthy,
+          comfortable, and happy.
+        </p>
+      </section>
+
+      <section className="mx-auto max-w-6xl px-6 pb-20">
+        {loading && (
+          <div className="py-16 text-center">
+            <div className="mx-auto h-10 w-10 animate-spin rounded-full border-4 border-[#E6D7FF] border-t-[#F26419]" />
+            <p className="mt-5 font-semibold text-[#6B5148]">
+              Loading pet care services...
+            </p>
+          </div>
+        )}
+
+        {!loading && error && (
+          <div className="rounded-3xl bg-[#FAD4E8] p-8 text-center">
+            <p className="text-lg font-bold">{error}</p>
+            <button
+              onClick={loadServices}
+              className="mt-5 rounded-full bg-[#240702] px-6 py-3 font-bold text-white hover:bg-[#310E68]"
+            >
+              Try Again
+            </button>
+          </div>
+        )}
+
+        {!loading && !error && services.length === 0 && (
+          <div className="rounded-3xl bg-[#E6D7FF] px-6 py-14 text-center">
+            <div className="text-6xl">🐾</div>
+            <h2 className="mt-5 text-2xl font-black">
+              No Services Available Yet
+            </h2>
+            <p className="mt-3 text-[#513B32]">
+              Our pet care providers haven't published any services yet.
+              Please check back soon.
+            </p>
+          </div>
+        )}
+
+        {!loading && !error && services.length > 0 && (
+          <>
+            <p className="mb-7 text-sm font-semibold text-[#6B5148]">
+              {services.length}{" "}
+              {services.length === 1 ? "service" : "services"} available
+            </p>
+
+            <div className="grid gap-7 md:grid-cols-2 lg:grid-cols-3">
+              {services.map((service) => {
+                const style =
+                  categoryStyles[service.category] || defaultStyle;
+
+                const bookingPath = `/bookings/new?serviceId=${service.id}`;
+                const loginPath = `/login?redirect=${encodeURIComponent(bookingPath)}`;
+
+                return (
+                  <article
+                    key={service.id}
+                    className={`${style.color} flex flex-col rounded-3xl p-8 shadow-sm transition-transform hover:-translate-y-1`}
+                  >
+                    <div className="text-6xl">{style.icon}</div>
+
+                    <p className="mt-5 text-sm font-bold uppercase tracking-wider text-[#6B5148]">
+                      {style.label}
+                    </p>
+
+                    <h2 className="mt-2 text-2xl font-black">
+                      {service.name}
+                    </h2>
+
+                    <p className="mt-4 min-h-16 flex-grow leading-7 text-[#513B32]">
+                      {service.description}
+                    </p>
+
+                    <div className="mt-6 border-t border-[#240702]/15 pt-5">
+                      <p className="text-xl font-black">
+                        ৳{Number(service.price).toLocaleString("en-BD")}
+                      </p>
+
+                      <p className="mt-1 text-sm text-[#513B32]">
+                        Duration: {service.durationMinutes} minutes
+                      </p>
+                    </div>
+
+                    <a
+                      href={loginPath}
+                      className="mt-7 inline-block rounded-full bg-[#240702] px-6 py-3 text-center font-bold text-white transition-colors hover:bg-[#310E68]"
+                    >
+                      Login to Book →
+                    </a>
+                  </article>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </section>
+
+      <footer className="bg-[#240702] px-6 py-8 text-center text-white">
+        <p className="font-bold">PawCareHub.</p>
+        <p className="mt-2 text-sm text-white/60">
+          Caring for pets, connecting people.
+        </p>
+      </footer>
+    </main>
+  );
+}
+
